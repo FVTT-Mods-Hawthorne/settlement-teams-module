@@ -1,4 +1,4 @@
-# Settlement Teams — v0.3.0
+# Settlement Teams — v0.3.1
 
 Teams and Leaders for a weekly settlement game on Foundry VTT (v14, built for PF2e NPCs but not tied to it). One of three planned modules: **Teams** (this one), **Tiles** (settlement-hex-manager) and **Settlement**.
 
@@ -9,6 +9,12 @@ Teams and Leaders for a weekly settlement game on Foundry VTT (v14, built for PF
 Needs **Settlement Core 0.3.0 or later** (`settlement-core`), enabled in the same world.
 
 Unzip into `Data/modules/settlement-teams/` (so that `module.json` is directly inside that folder), restart Foundry, enable **Settlement Teams**.
+
+Permanent installation and automatic-update manifest:
+
+`https://raw.githubusercontent.com/FVTT-Mods-Hawthorne/settlement-teams-module/main/module.json`
+
+The manifest URL remains unchanged between releases. Each manifest points its `download` field to that version's release ZIP.
 
 Open the window from the **Teams** button in the token scene controls, or with a macro: `game.modules.get("settlement-teams").api.open()`.
 
