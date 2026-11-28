@@ -2,7 +2,7 @@
   "id": "settlement-teams",
   "title": "Settlement Teams",
   "description": "Teams and Leaders for a weekly settlement game: players sort refugees into Teams without seeing the NPC sheets, with skill breakdowns, quick rolls, Passive Scores, Injuries, weekly actions and a Stash per Team.",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "authors": [
     {
       "name": "Force"
@@ -29,7 +29,7 @@
   "license": "MIT",
   "url": "https://github.com/FVTT-Mods-Hawthorne/settlement-teams-module",
   "manifest": "https://raw.githubusercontent.com/FVTT-Mods-Hawthorne/settlement-teams-module/main/module.json",
-  "download": "https://github.com/FVTT-Mods-Hawthorne/settlement-teams-module/releases/download/v0.3.1/settlement-teams-v0.3.1.zip",
+  "download": "https://github.com/FVTT-Mods-Hawthorne/settlement-teams-module/releases/download/v0.3.2/settlement-teams-v0.3.2.zip",
   "relationships": {
     "requires": [
       {

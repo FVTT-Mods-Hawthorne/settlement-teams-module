@@ -64,7 +64,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
               --title "$RELEASE_TAG beta" \
-              --notes "Settlement Teams v0.3.1 moves automatic updates to a permanent main-branch manifest URL and adds bridge manifests for older installations. Includes module.json and an installable Foundry VTT module ZIP." \
+              --notes "Settlement Teams v${RELEASE_TAG#v}. See the README for the changes in this version. Includes module.json and an installable Foundry VTT module ZIP." \
               --prerelease \
               --target "$GITHUB_SHA"
           fi

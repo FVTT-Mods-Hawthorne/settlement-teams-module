@@ -111,3 +111,13 @@ test("apply: one reducer for every change, with player permissions", () => {
   assert.throws(() => C.apply(fresh, "importState", { state: s }, player(["playersCanManage"])), /Only the GM/);
   assert.throws(() => C.apply(s, "nonsense", {}));
 });
+
+test("teamSheet: best member modifier per skill, highest level, Leader left out", () => {
+  const s = C.validateState({}); const id = C.apply(s, "addTeam", { name: "Scouts" });
+  C.apply(s, "upsertMembers", { teamId: id, members: [
+    { id: "m1", actorUuid: "Actor.m1", name: "Ilo", level: 1, skills: { survival: { label: "Survival", mod: 7 }, perception: { label: "Perception", mod: 4 } } },
+    { id: "m2", actorUuid: "Actor.m2", name: "Ana", level: 2, skills: { survival: { label: "Survival", mod: 5 }, "farming-lore": { label: "Farming Lore", mod: 6 } } }] });
+  const sheet = C.teamSheet(s, id);
+  assert.equal(sheet.level, 2); assert.equal(sheet.skills.survival.mod, 7); assert.equal(sheet.skills.perception.mod, 4);
+  assert.deepEqual(sheet.skills["farming-lore"], { label: "Farming Lore", mod: 6 });
+});

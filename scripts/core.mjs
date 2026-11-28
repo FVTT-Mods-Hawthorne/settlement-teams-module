@@ -128,6 +128,18 @@ export function teamSkillMod(state, teamId, slug, method = "highest") {
   if (method === "lowest") return Math.min(...mods);
   return Math.max(...mods);
 }
+/** What a Team's own sheet should show: for each skill the highest modifier among its members (the Leader rolls separately), and the highest level. */
+export function teamSheet(state, teamId) {
+  const team = need(state, teamId), skills = {}; let level = 0;
+  for (const id of team.memberIds) {
+    const m = state.members[id]; if (!m) continue;
+    level = Math.max(level, clampInt(m.level, 0, 30));
+    for (const [slug, sk] of Object.entries(m.skills || {})) {
+      if (Number.isFinite(sk?.mod) && (!skills[slug] || sk.mod > skills[slug].mod)) skills[slug] = { label: sk.label || slug, mod: sk.mod };
+    }
+  }
+  return { name: team.name, level, skills, members: team.memberIds.length };
+}
 export function leaderSkillMod(state, teamId, slug) {
   const leader = state.members[need(state, teamId).leaderId];
   const mod = leader?.skills?.[slug]?.mod;

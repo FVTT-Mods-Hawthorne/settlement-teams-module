@@ -129,7 +129,7 @@ async function request(action, a = {}) {
     case "renameTeam": {
       await dispatch("renameTeam", a);
       const team = getState().teams[a.teamId], actor = game.actors.get(team?.actorId);
-      if (actor && gm()) await actor.update({ name: team.name, "prototypeToken.name": team.name }).catch(() => {});
+      if (actor && gm()) await syncTeamActor(team, getState());
       return;
     }
     case "ensureTeamActor": {
@@ -145,6 +145,7 @@ async function request(action, a = {}) {
         prototypeToken: { name: team.name, actorLink: true, disposition: 1, displayName: CONST.TOKEN_DISPLAY_MODES.HOVER, texture: { src: img } }
       });
       await dispatch("setTeamActor", { teamId: team.id, actorId: actor.id });
+      await syncTeamActor(getState().teams[team.id], getState());
       return actor.id;
     }
     default: return dispatch(action, a);
@@ -212,6 +213,67 @@ function showPortrait(memberId) {
   const title = displayName(m);
   try { new foundry.applications.apps.ImagePopout({ src: m.img, window: { title } }).render(true); }
   catch { try { new ImagePopout(m.img, { title }).render(true); } catch (e) { notify(`Could not open the portrait: ${e.message}`, "warn"); } }
+}
+/* A Team's actor and tokens mirror the Team: its name everywhere, and (PF2e NPC sheets) its members' best skills. */
+const PF2E_SKILLS = ["acrobatics", "arcana", "athletics", "crafting", "deception", "diplomacy", "intimidation", "medicine", "nature", "occultism", "performance", "religion", "society", "stealth", "survival", "thievery"];
+async function syncTeamActor(team, state) {
+  const actor = game.actors.get(team?.actorId); if (!actor) return;
+  try {
+    const patch = {};
+    if (actor.name !== team.name) patch.name = team.name;
+    if (actor.prototypeToken?.name !== team.name) patch["prototypeToken.name"] = team.name;
+    if (Object.keys(patch).length) await actor.update(patch);
+    for (const scene of game.scenes) {
+      const fix = scene.tokens.filter(tk => tk.actorId === actor.id && tk.name !== team.name).map(tk => ({ _id: tk.id, name: team.name }));
+      if (fix.length) await scene.updateEmbeddedDocuments("Token", fix);
+    }
+  } catch (e) { console.warn(`${ID} | could not update the Team's actor or token names`, e); }
+  if (game.system?.id !== "pf2e" || actor.type !== "npc") return;
+  try {
+    const sheet = C.teamSheet(state, team.id), patch = {}, src = actor._source?.system ?? {};
+    if (Number(src.details?.level?.value) !== sheet.level) patch["system.details.level.value"] = sheet.level;
+    const per = sheet.skills.perception?.mod ?? 0;
+    if (Number(src.perception?.mod) !== per) patch["system.perception.mod"] = per;
+    for (const slug of PF2E_SKILLS) {
+      const want = sheet.skills[slug]?.mod, have = src.skills?.[slug]?.base;
+      if (want !== undefined && Number(have) !== want) patch[`system.skills.${slug}.base`] = want;
+      else if (want === undefined && have !== undefined && Number(have) !== 0) patch[`system.skills.${slug}.base`] = 0;
+    }
+    if (Object.keys(patch).length) await actor.update(patch);
+    // Anything that is not a standard skill (Lores) is an item on a PF2e NPC.
+    const lores = Object.entries(sheet.skills).filter(([slug]) => slug !== "perception" && !PF2E_SKILLS.includes(slug));
+    const mine = actor.items.filter(i => i.type === "lore" && i.getFlag(ID, "slug"));
+    const create = [], update = [], keep = new Set();
+    for (const [slug, sk] of lores) {
+      const item = mine.find(i => i.getFlag(ID, "slug") === slug);
+      if (!item) create.push({ name: sk.label, type: "lore", system: { mod: { value: sk.mod } }, flags: { [ID]: { slug } } });
+      else { keep.add(item.id); if (Number(item._source?.system?.mod?.value) !== sk.mod || item.name !== sk.label) update.push({ _id: item.id, name: sk.label, "system.mod.value": sk.mod }); }
+    }
+    const remove = mine.filter(i => !keep.has(i.id)).map(i => i.id);
+    if (create.length) await actor.createEmbeddedDocuments("Item", create);
+    if (update.length) await actor.updateEmbeddedDocuments("Item", update);
+    if (remove.length) await actor.deleteEmbeddedDocuments("Item", remove);
+  } catch (e) { console.warn(`${ID} | could not copy the Team's skills onto its sheet`, e); }
+}
+let syncTimer = null;
+/** Hosting GM only: bring every Team's actor and tokens into line shortly after any change. */
+function queueSync() {
+  if (!host()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => { const state = getState(); for (const team of Object.values(state.teams)) if (team.actorId) await syncTeamActor(team, state); }, 800);
+}
+/** A change made on a placed Team token (art, size, name display...) is saved to the Team's actor, so new tokens match. */
+const TOKEN_LOOK = ["texture", "width", "height", "displayName", "displayBars", "disposition", "ring", "alpha", "light", "sight"];
+async function saveTokenLook(token, change) {
+  if (!host() || !token?.actorId || !TOKEN_LOOK.some(k => k in change)) return;
+  const actor = game.actors.get(token.actorId); if (!actor?.getFlag(ID, "teamId")) return;
+  try {
+    const src = token.toObject(), patch = {};
+    for (const k of TOKEN_LOOK) if (k in change && k in src) patch[k] = src[k];
+    await actor.update({ prototypeToken: patch });
+    const art = change.texture?.src;
+    if (art && (!actor.img || actor.img === "icons/svg/mystery-man.svg" || actor.img === actor.getFlag(ID, "tokenArt"))) await actor.update({ img: art, [`flags.${ID}.tokenArt`]: art });
+  } catch (e) { console.warn(`${ID} | could not save the token's look to the Team's actor`, e); }
 }
 async function placeTeamToken(teamId) {
   if (!gm()) return;
@@ -493,7 +555,7 @@ function renderApp(app) {
 
 let app = null;
 function openApp() { app ??= new TeamsApp(); app.render(true); return app; }
-const rerender = () => { if (app?.rendered) app.render(); Hooks.callAll("settlementTeams.changed", getState()); };
+const rerender = () => { if (app?.rendered) app.render(); Hooks.callAll("settlementTeams.changed", getState()); if (game.ready) queueSync(); };
 
 /* ------------------------------------------------------------------ */
 /* settlement-core link: Teams keeps its data in core's store and writes through core's pipeline. */
@@ -539,6 +601,7 @@ Hooks.once("init", () => {
     teamRoll, placeToken: placeTeamToken, getTeamActor: teamId => game.actors.get(getState().teams[teamId]?.actorId) || null,
     actionBudget: teamId => { const t = getState().teams[teamId]; return t ? { budget: C.actionBudget(t), spent: C.actionsSpent(t) } : null; },
     moveMember: (memberId, teamId) => request("moveMember", { memberId, teamId }),
+    renameTeam: (teamId, name) => request("renameTeam", { teamId, name }), syncTeamActors: queueSync,
     assign: (teamId, activity, note) => request("assign", { teamId, activity, note }),
     setInjuries: (teamId, injuries) => request("setInjuries", { teamId, injuries }),
     adjustInjuries: (teamId, delta) => request("adjustInjuries", { teamId, delta }),
@@ -555,7 +618,8 @@ Hooks.once("ready", () => {
   if (!gm()) return;
   // A Team's location follows its token.
   Hooks.on("createToken", token => trackToken(token));
-  Hooks.on("updateToken", (token, change) => { if ("x" in change || "y" in change) trackToken(token); });
+  Hooks.on("updateToken", (token, change) => { if ("x" in change || "y" in change) trackToken(token); saveTokenLook(token, change); });
+  queueSync();
   // Keep the published summaries in step with the actor sheets.
   // A skill change can arrive as an actor update or as a change to one of its items (PF2e Lores and many NPC skills are items).
   let timer = null;

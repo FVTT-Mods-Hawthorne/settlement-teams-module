@@ -1,4 +1,4 @@
-# Settlement Teams — v0.3.1
+# Settlement Teams — v0.3.2
 
 Teams and Leaders for a weekly settlement game on Foundry VTT (v14, built for PF2e NPCs but not tied to it). One of three planned modules: **Teams** (this one), **Tiles** (settlement-hex-manager) and **Settlement**.
 
@@ -31,6 +31,12 @@ Open the window from the **Teams** button in the token scene controls, or with a
 - **Weekly actions:** 2 per Team, +1 with **Near Secure**; the budget is enforced. **Start new week** clears assignments.
 - **Stash per Team:** items with quantities, by typing a name or dragging an Item on; items can be handed to another Team.
 - **GM tools stay visible; only the Actor roster table collapses.**
+
+## Changes in v0.3.2
+
+- A Team's actor and every token of it take the Team's name, and follow it when the Team is renamed (by the GM or a player).
+- Changing a placed Team token's art, size or display settings saves them to the Team's actor, so a replacement token looks the same.
+- On PF2e, the Team's actor sheet is filled from its members: each skill, Perception and Lore at the highest member's modifier, and the highest member's level. It updates when membership or members' skills change. Injuries and toolkits are not on the sheet; the Teams window applies those.
 
 ## Changes in v0.3.0
 

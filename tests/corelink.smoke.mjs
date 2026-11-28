@@ -26,9 +26,12 @@ const mods = { "settlement-teams": {}, "settlement-core": { active: true, api: c
 globalThis.game = {
   user, users: { filter: f => [{ id: "u1", active: true, isGM: true }].filter(f), get: () => user },
   settings: { register: (m, k, d) => reg.set(k, d), get: (m, k) => settings.has(k) ? settings.get(k) : reg.get(k).default, set: async (m, k, v) => { settings.set(k, structuredClone(v)); } },
-  modules: { get: id => mods[id] }, folders: { filter: () => [], get: () => null, find: () => null }, socket: { on() {}, emit() {} }, actors: { get: () => null },
-  scenes: { get: id => (id === "s1" ? { id: "s1", name: "Liftland" } : null) }, packs: { filter: () => [], get: () => null }
+  modules: { get: id => mods[id] }, folders: { filter: () => [], get: () => null, find: () => null }, socket: { on() {}, emit() {} }, actors: { get: id => (id === "actorT" ? teamActor : null) }, system: { id: "pf2e" },
+  scenes: Object.assign([{ id: "s1", name: "Liftland", tokens: [{ id: "tk1", actorId: "actorT", name: "Old name" }], updateEmbeddedDocuments: async (k, u) => tokenUpdates.push(...u) }], { get: id => (id === "s1" ? { id: "s1", name: "Liftland" } : null) }), packs: { filter: () => [], get: () => null }
 };
+const tokenUpdates = [], actorUpdates = [], created = [];
+const teamActor = { id: "actorT", name: "Old name", type: "npc", prototypeToken: { name: "Old name" }, _source: { system: { skills: { stealth: { base: 3 } } } }, items: [], img: "icons/svg/mystery-man.svg",
+  getFlag: (m, k) => (k === "teamId" ? "x" : undefined), update: async p => actorUpdates.push(p), createEmbeddedDocuments: async (k, d) => created.push(...d) };
 const C = await import("../scripts/core.mjs");
 await import("../scripts/module.mjs");
 hooks.init();
@@ -74,4 +77,19 @@ test("players go through core with the same permission rules", async () => {
   await api.moveMember("a1", null);
   assert.deepEqual(api.getTeam(oldTeam).memberIds, []);
   isGM = true;
+});
+test("the Team's actor and tokens follow the Team: name, skills, and a token's look", async () => {
+  await hooks["on:updateToken"]({ actorId: "actorT", toObject: () => ({ texture: { src: "art.webp" }, width: 2 }) }, { texture: { src: "art.webp" } });
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(actorUpdates[0], { prototypeToken: { texture: { src: "art.webp" } } });
+  assert.equal(actorUpdates[1].img, "art.webp");
+  actorUpdates.length = 0;
+  const st = structuredClone(coreState.modules["settlement-teams"].public.state);
+  st.members.a1.skills["farming-lore"] = { label: "Farming Lore", mod: 6 }; st.teams[oldTeam].memberIds = ["a1"];
+  coreState.modules["settlement-teams"].public.state = st;
+  await api.renameTeam(oldTeam, "Foragers");
+  assert.deepEqual(actorUpdates[0], { name: "Foragers", "prototypeToken.name": "Foragers" });
+  assert.deepEqual(tokenUpdates, [{ _id: "tk1", name: "Foragers" }]);
+  assert.deepEqual(actorUpdates[1], { "system.details.level.value": 1, "system.perception.mod": 0, "system.skills.stealth.base": 0, "system.skills.survival.base": 7 });
+  assert.equal(created[0].name, "Farming Lore"); assert.equal(created[0].system.mod.value, 6);
 });
