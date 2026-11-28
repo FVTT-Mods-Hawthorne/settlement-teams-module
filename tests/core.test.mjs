@@ -92,3 +92,22 @@ test("validateState repairs bad data", () => {
   assert.equal(v.teams[a].assignments.length, 0); assert.equal(v.teams[a].leaderId, "");
   assert.deepEqual(C.validateState(null).teams, {});
 });
+
+test("apply: one reducer for every change, with player permissions", () => {
+  const s = C.validateState({});
+  const id = C.apply(s, "addTeam", { name: "Scouts" });
+  C.apply(s, "upsertMembers", { members: [{ id: "m1", actorUuid: "Actor.m1", name: "Ilo", level: 1, skills: {} }], teamId: id });
+  assert.deepEqual(s.teams[id].memberIds, ["m1"]);
+  const player = allowed => ({ isGM: false, allows: k => allowed.includes(k) });
+  assert.throws(() => C.apply(s, "setInjuries", { teamId: id, injuries: 1 }, player(["playersCanManage", "playersCanEditStash"])), /Only the GM/);
+  assert.throws(() => C.apply(s, "moveMember", { memberId: "m1", teamId: null }, player([])), /Only the GM/);
+  C.apply(s, "moveMember", { memberId: "m1", teamId: null }, player(["playersCanManage"]));
+  assert.deepEqual(s.teams[id].memberIds, []);
+  C.apply(s, "setLocation", { teamId: id, sceneId: "s1", hexKey: "3,4" });
+  assert.deepEqual(s.teams[id].location, { sceneId: "s1", hexKey: "3,4" });
+  const fresh = C.validateState({});
+  assert.equal(C.apply(fresh, "importState", { state: s }), 1);
+  assert.equal(fresh.teams[id].name, "Scouts"); assert.ok(fresh.members.m1);
+  assert.throws(() => C.apply(fresh, "importState", { state: s }, player(["playersCanManage"])), /Only the GM/);
+  assert.throws(() => C.apply(s, "nonsense", {}));
+});

@@ -224,3 +224,67 @@ export function spendToolkit(state, teamId) {
   const bonus = kit.uses; kit.uses -= 1; if (kit.uses <= 0) kit.inUse = false;
   return { bonus, name: kit.name, left: kit.uses };
 }
+
+/* ---------- one entry point for every change ---------- */
+/** Actions a player may request, and the setting that allows each. Everything else is GM-only. */
+export const PLAYER_ACTIONS = {
+  moveMember: "playersCanManage", assign: "playersCanManage", unassign: "playersCanManage", setPcLed: "playersCanManage",
+  stashAdd: "playersCanEditStash", stashUpdate: "playersCanEditStash", stashRemove: "playersCanEditStash",
+  stashMove: "playersCanEditStash", spendToolkit: "playersCanEditStash"
+};
+/**
+ * Apply one change to a Teams state. Pure: no Foundry calls, so it runs the same in the standalone store and inside
+ * a settlement-core action. `who` = { isGM, allows(settingKey) }. Throws on a permission or rule failure.
+ */
+export function apply(state, action, a = {}, who = { isGM: true, allows: () => true }) {
+  if (!who.isGM) {
+    const key = PLAYER_ACTIONS[action];
+    if (!key || !who.allows(key)) throw Error("Only the GM can do that");
+  }
+  const team = () => need(state, a.teamId);
+  switch (action) {
+    case "addTeam": return addTeam(state, a.name);
+    case "removeTeam": return removeTeam(state, a.teamId);
+    case "renameTeam": return renameTeam(state, a.teamId, a.name);
+    case "moveMember": return moveMember(state, a.memberId, a.teamId || null);
+    case "removeMember": return removeMember(state, a.memberId);
+    case "setLeader": return setLeaderFlag(state, a.memberId, a.leader);
+    case "upsertMembers": {
+      let n = 0;
+      for (const m of a.members || []) {
+        if (!m?.id) continue;
+        upsertMember(state, m); n++;
+        if (a.teamId && state.teams[a.teamId] && !teamOf(state, m.id)) moveMember(state, m.id, a.teamId);
+      }
+      return n;
+    }
+    case "setAliasData": {
+      const m = state.members[a.memberId]; if (!m) throw Error("Unknown member");
+      if (a.snapshot) Object.assign(m, a.snapshot, { id: m.id });
+      m.alias = text(a.alias, 80); if (m.alias && !a.snapshot) m.name = "";
+      return;
+    }
+    case "setInjuries": return setInjuries(state, a.teamId, a.injuries);
+    case "adjustInjuries": return setInjuries(state, a.teamId, team().injuries + Number(a.delta || 0));
+    case "setNearSecure": team().nearSecure = !!a.value; return;
+    case "setPcLed": team().pcLed = !!a.value; return;
+    case "setLocation": team().location = { sceneId: text(a.sceneId, 40), hexKey: text(a.hexKey, 40) }; return;
+    case "setTeamActor": team().actorId = text(a.actorId, 40); return;
+    case "setNotes": team().notes = text(a.notes, 5000); return;
+    case "assign": return assign(state, a.teamId, a.activity, a.note);
+    case "unassign": return unassign(state, a.teamId, a.assignmentId);
+    case "resetWeek": return resetWeek(state);
+    case "applyRecovery": return applyRecovery(state, a.teamId, a.rolls || []);
+    case "stashAdd": return stashAdd(state, a.teamId, a.item);
+    case "stashUpdate": return stashUpdate(state, a.teamId, a.itemId, a.patch || {});
+    case "stashRemove": return stashRemove(state, a.teamId, a.itemId);
+    case "stashMove": return stashMove(state, a.teamId, a.itemId, a.toTeamId);
+    case "spendToolkit": return spendToolkit(state, a.teamId);
+    case "importState": {
+      const v = validateState(a.state);
+      state.teams = v.teams; state.order = v.order; state.members = v.members; state.week = v.week;
+      return Object.keys(v.teams).length;
+    }
+    default: throw Error(`Unknown action ${action}`);
+  }
+}

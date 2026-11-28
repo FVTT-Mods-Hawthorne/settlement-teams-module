@@ -1,10 +1,12 @@
-# Settlement Teams — v0.2.0
+# Settlement Teams — v0.3.0
 
-Teams and Leaders for a weekly settlement game on Foundry VTT (v13/v14, built for PF2e NPCs but not tied to it). One of three planned modules: **Teams** (this one), **Tiles** (settlement-hex-manager) and **Settlement**.
+Teams and Leaders for a weekly settlement game on Foundry VTT (v14, built for PF2e NPCs but not tied to it). One of three planned modules: **Teams** (this one), **Tiles** (settlement-hex-manager) and **Settlement**.
 
-> **Untested in Foundry.** The rules code and the window's HTML are covered by Node tests (`node --test tests/core.test.mjs tests/ui.smoke.mjs`), but nothing here has run in a live world yet. Back up the world before enabling it and report console errors (F12).
+> **Untested in Foundry.** The rules code and the window's HTML are covered by Node tests (`node --test tests/*.mjs`), but nothing here has run in a live world yet. Back up the world before enabling it and report console errors (F12).
 
 ## Install
+
+Needs **Settlement Core 0.3.0 or later** (`settlement-core`), enabled in the same world.
 
 Unzip into `Data/modules/settlement-teams/` (so that `module.json` is directly inside that folder), restart Foundry, enable **Settlement Teams**.
 
@@ -23,6 +25,16 @@ Open the window from the **Teams** button in the token scene controls, or with a
 - **Weekly actions:** 2 per Team, +1 with **Near Secure**; the budget is enforced. **Start new week** clears assignments.
 - **Stash per Team:** items with quantities, by typing a name or dragging an Item on; items can be handed to another Team.
 - **GM tools stay visible; only the Actor roster table collapses.**
+
+## Changes in v0.3.0
+
+- **Runs on Settlement Core.** Team data now lives in Core's store (`modules["settlement-teams"].public.state`) and every change goes through Core's write pipeline as the action `settlement-teams.apply` (`{action, args}`). Other modules read it with `core.getModuleData("settlement-teams").public.state` or this module's own API, and hear about changes through `settlementCore.changed` or `settlementTeams.changed`.
+- **One-time carry-over.** The first time the hosting GM loads a world with Core active, existing Teams data is copied into Core. The old world setting is left untouched as a backup.
+- **A Team's location follows its token.** Moving a Team's token records the scene and hex key (`"row,col"`, the same key the tile modules use).
+- **Tile information on the Team card.** If Core has a tile at that hex: terrain, Travel / Explore / Forage DCs and Security. One-click buttons put a tile DC or an activity's base DC (Work, Improve, Recover + Injuries) into the DC box.
+- If Core is missing or older than 0.3.0, Teams warns the GM and falls back to its own storage, with no tile information.
+- Near Secure is still a GM tick box (not worked out from the map yet).
+- API additions: `usingCore()`, `getTileInfo(teamId)`.
 
 ## Changes in v0.2.0
 
@@ -56,6 +68,8 @@ The hook `settlementTeams.changed` fires with the new state after every change. 
 ## Known gaps
 
 - PCs are not tracked as units (their 3 actions, Aid).
-- Activities are assigned and budgeted but not resolved here; resolution needs tile DCs from the Tiles module.
+- Activities are assigned and budgeted but not resolved here (no resources, explores or progress are written back to Core yet).
+- Tile information only appears for hexes that exist in Settlement Core. The Tile Manager does not write to Core yet.
+- Near Secure is not worked out automatically.
 - Leader Feats, Fortune rerolls and Team training are not modelled yet.
 - Team members' skill numbers update when the GM is online (on sheet changes, or *Refresh from sheets*).

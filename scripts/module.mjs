@@ -8,16 +8,21 @@ const gm = () => !!game.user?.isGM;
 const authority = () => game.users?.filter(u => u.active && u.isGM).sort((a, b) => a.id.localeCompare(b.id))[0]?.id;
 const host = () => gm() && authority() === game.user.id;
 const setting = key => game.settings.get(ID, key);
-const getState = () => C.validateState(foundry.utils.deepClone(setting("state")));
+const CORE_ID = "settlement-core", CORE_MIN = "0.3.0", CORE_ACTION = `${ID}.apply`;
+/** settlement-core's API when it is active, new enough and has what we use; otherwise null and Teams runs on its own store. */
+let core = null;
+function findCore() {
+  const mod = game.modules.get(CORE_ID), api = mod?.active ? mod.api : null;
+  const ok = api && ["request", "registerAction", "getModuleData", "tileDCs", "tileSecurity", "getTile"].every(k => typeof api[k] === "function")
+    && !foundry.utils.isNewerVersion(CORE_MIN, String(api.version || "0"));
+  return ok ? api : null;
+}
+const getState = () => C.validateState(foundry.utils.deepClone(core ? (core.getModuleData(ID)?.public?.state ?? {}) : setting("state")));
 const DEGREE_LABEL = { criticalSuccess: "Critical Success", success: "Success", failure: "Failure", criticalFailure: "Critical Failure" };
 
 /* ------------------------------------------------------------------ */
-/* Permissions: which actions a player may request, and under which setting */
-const PLAYER_ACTIONS = {
-  moveMember: "playersCanManage", assign: "playersCanManage", unassign: "playersCanManage", setPcLed: "playersCanManage",
-  stashAdd: "playersCanEditStash", stashUpdate: "playersCanEditStash", stashRemove: "playersCanEditStash",
-  stashMove: "playersCanEditStash", spendToolkit: "playersCanEditStash"
-};
+/* Permissions: which actions a player may request, and under which setting (the table lives in core.mjs) */
+const PLAYER_ACTIONS = C.PLAYER_ACTIONS;
 const can = action => gm() || (PLAYER_ACTIONS[action] ? !!setting(PLAYER_ACTIONS[action]) : false);
 
 /* ------------------------------------------------------------------ */
@@ -54,12 +59,14 @@ const displayName = member => {
 /* State changes. Only the hosting GM writes; everyone else asks over the socket. */
 let queue = Promise.resolve();
 const pending = new Map();
+const who = sender => ({ isGM: !!sender?.isGM, allows: key => !!setting(key) });
 
-function mutate(task) {
+/** Standalone store: the hosting GM applies the change to the world setting. */
+function mutate(action, args, sender) {
   const job = queue.then(async () => {
     if (!host()) throw Error("An active GM must be online to change teams");
     const state = getState();
-    const result = await task(state);
+    const result = C.apply(state, action, args, who(sender));
     state.revision++;
     await game.settings.set(ID, "state", C.validateState(state));
     return result;
@@ -67,74 +74,10 @@ function mutate(task) {
   queue = job.catch(() => {});
   return job;
 }
-
-async function perform(action, a = {}, sender = game.user) {
-  if (!sender.isGM) {
-    const key = PLAYER_ACTIONS[action];
-    if (!key || !setting(key)) throw Error("Only the GM can do that");
-  }
-  switch (action) {
-    case "addTeam": return mutate(s => C.addTeam(s, a.name));
-    case "removeTeam": return mutate(s => C.removeTeam(s, a.teamId));
-    case "renameTeam": return mutate(async s => {
-      C.renameTeam(s, a.teamId, a.name);
-      const actor = game.actors.get(s.teams[a.teamId].actorId);
-      if (actor) await actor.update({ name: s.teams[a.teamId].name, "prototypeToken.name": s.teams[a.teamId].name }).catch(() => {});
-    });
-    case "ensureTeamActor": return mutate(async s => {
-      const team = s.teams[a.teamId]; if (!team) throw Error("Unknown team");
-      if (team.actorId && game.actors.get(team.actorId)) return team.actorId;
-      const types = Object.keys(CONFIG.Actor?.dataModels ?? {}).concat(game.documentTypes?.Actor ?? []).filter(x => x !== "base");
-      const type = types.includes("npc") ? "npc" : types[0];
-      const folder = game.folders.find(f => f.type === "Actor" && f.getFlag(ID, "teams")) ?? await Folder.create({ name: "Teams", type: "Actor", flags: { [ID]: { teams: true } } });
-      const img = "icons/svg/mystery-man.svg";
-      const actor = await Actor.create({
-        name: team.name, type, img, folder: folder.id, ownership: { default: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER }, flags: { [ID]: { teamId: team.id } },
-        prototypeToken: { name: team.name, actorLink: true, disposition: 1, displayName: CONST.TOKEN_DISPLAY_MODES.HOVER, texture: { src: img } }
-      });
-      team.actorId = actor.id; return actor.id;
-    });
-    case "moveMember": return mutate(s => C.moveMember(s, a.memberId, a.teamId || null));
-    case "removeMember": return mutate(s => C.removeMember(s, a.memberId));
-    case "setLeader": return mutate(s => C.setLeaderFlag(s, a.memberId, a.leader));
-    case "setAlias": return mutate(async s => {
-      const m = s.members[a.memberId]; if (!m) throw Error("Unknown member");
-      m.alias = String(a.alias || "").slice(0, 80);
-      const actor = await loadActor(m); if (actor) Object.assign(m, snapshotActor(actor, m));
-    });
-    case "addActors": return mutate(async s => {
-      let n = 0;
-      for (const uuid of a.uuids || []) {
-        const actor = await fromUuid(uuid); if (!actor || actor.documentName !== "Actor") continue;
-        C.upsertMember(s, snapshotActor(actor, s.members[actor.id])); n++;
-        if (a.teamId && s.teams[a.teamId] && !C.teamOf(s, actor.id)) C.moveMember(s, actor.id, a.teamId);
-      }
-      return n;
-    });
-    case "refresh": return mutate(async s => {
-      for (const m of Object.values(s.members)) { const actor = await loadActor(m); if (actor) Object.assign(m, snapshotActor(actor, m)); }
-    });
-    case "setInjuries": return mutate(s => C.setInjuries(s, a.teamId, a.injuries));
-    case "adjustInjuries": return mutate(s => C.setInjuries(s, a.teamId, (s.teams[a.teamId]?.injuries || 0) + Number(a.delta || 0)));
-    case "setNearSecure": return mutate(s => { if (!s.teams[a.teamId]) throw Error("Unknown team"); s.teams[a.teamId].nearSecure = !!a.value; });
-    case "setPcLed": return mutate(s => { if (!s.teams[a.teamId]) throw Error("Unknown team"); s.teams[a.teamId].pcLed = !!a.value; });
-    case "setLocation": return mutate(s => { if (!s.teams[a.teamId]) throw Error("Unknown team"); s.teams[a.teamId].location = { sceneId: a.sceneId || "", hexKey: a.hexKey || "" }; });
-    case "setNotes": return mutate(s => { if (!s.teams[a.teamId]) throw Error("Unknown team"); s.teams[a.teamId].notes = String(a.notes || ""); });
-    case "assign": return mutate(s => C.assign(s, a.teamId, a.activity, a.note));
-    case "unassign": return mutate(s => C.unassign(s, a.teamId, a.assignmentId));
-    case "resetWeek": return mutate(s => C.resetWeek(s));
-    case "applyRecovery": return mutate(s => C.applyRecovery(s, a.teamId, a.rolls || []));
-    case "stashAdd": return mutate(s => C.stashAdd(s, a.teamId, a.item));
-    case "stashUpdate": return mutate(s => C.stashUpdate(s, a.teamId, a.itemId, a.patch || {}));
-    case "stashRemove": return mutate(s => C.stashRemove(s, a.teamId, a.itemId));
-    case "stashMove": return mutate(s => C.stashMove(s, a.teamId, a.itemId, a.toTeamId));
-    case "spendToolkit": return mutate(s => C.spendToolkit(s, a.teamId));
-    default: throw Error(`Unknown action ${action}`);
-  }
-}
-
-function request(action, args = {}) {
-  if (host()) return perform(action, args, game.user);
+/** Send one pure change to whichever store is in use. */
+function dispatch(action, args = {}) {
+  if (core) return core.request(CORE_ACTION, { action, args });
+  if (host()) return mutate(action, args, game.user);
   return new Promise((resolve, reject) => {
     const target = authority();
     if (!target) return reject(Error("A GM must be online to change teams"));
@@ -145,15 +88,66 @@ function request(action, args = {}) {
   });
 }
 function onSocket(m) {
-  if (m?.type === "request" && host() && m.target === game.user.id) {
+  if (m?.type === "request" && host() && m.target === game.user.id && !core) {
     const sender = game.users.get(m.sender); if (!sender) return;
-    Promise.resolve().then(() => perform(m.action, m.args || {}, sender)).then(
+    Promise.resolve().then(() => mutate(m.action, m.args || {}, sender)).then(
       value => game.socket.emit(CHANNEL, { type: "reply", to: sender.id, requestId: m.requestId, ok: true, value }),
       e => game.socket.emit(CHANNEL, { type: "reply", to: sender.id, requestId: m.requestId, ok: false, error: e.message }));
   } else if (m?.type === "reply" && m.to === game.user.id) {
     const p = pending.get(m.requestId); if (!p) return;
     clearTimeout(p.timer); pending.delete(m.requestId);
     m.ok ? p.resolve(m.value) : p.reject(Error(m.error));
+  }
+}
+/**
+ * Every change goes through here. A few GM-only actions need Foundry work first (loading actors, creating a Team's
+ * actor); that happens on this client, then one pure change is dispatched.
+ */
+async function request(action, a = {}) {
+  switch (action) {
+    case "addActors": {
+      if (!gm()) throw Error("Only the GM can do that");
+      const state = getState(), members = [];
+      for (const uuid of a.uuids || []) {
+        const actor = await fromUuid(uuid).catch(() => null); if (!actor || actor.documentName !== "Actor") continue;
+        members.push(snapshotActor(actor, state.members[actor.id]));
+      }
+      return dispatch("upsertMembers", { members, teamId: a.teamId });
+    }
+    case "refresh": {
+      if (!gm()) throw Error("Only the GM can do that");
+      const members = [];
+      for (const m of Object.values(getState().members)) { const actor = await loadActor(m); if (actor) members.push(snapshotActor(actor, m)); }
+      return dispatch("upsertMembers", { members });
+    }
+    case "setAlias": {
+      if (!gm()) throw Error("Only the GM can do that");
+      const m = getState().members[a.memberId]; if (!m) throw Error("Unknown member");
+      const alias = String(a.alias || "").slice(0, 80), actor = await loadActor(m);
+      return dispatch("setAliasData", { memberId: m.id, alias, snapshot: actor ? snapshotActor(actor, { ...m, alias }) : null });
+    }
+    case "renameTeam": {
+      await dispatch("renameTeam", a);
+      const team = getState().teams[a.teamId], actor = game.actors.get(team?.actorId);
+      if (actor && gm()) await actor.update({ name: team.name, "prototypeToken.name": team.name }).catch(() => {});
+      return;
+    }
+    case "ensureTeamActor": {
+      if (!gm()) throw Error("Only the GM can do that");
+      const team = getState().teams[a.teamId]; if (!team) throw Error("Unknown team");
+      if (team.actorId && game.actors.get(team.actorId)) return team.actorId;
+      const types = Object.keys(CONFIG.Actor?.dataModels ?? {}).concat(game.documentTypes?.Actor ?? []).filter(x => x !== "base");
+      const type = types.includes("npc") ? "npc" : types[0];
+      const folder = game.folders.find(f => f.type === "Actor" && f.getFlag(ID, "teams")) ?? await Folder.create({ name: "Teams", type: "Actor", flags: { [ID]: { teams: true } } });
+      const img = "icons/svg/mystery-man.svg";
+      const actor = await Actor.create({
+        name: team.name, type, img, folder: folder.id, ownership: { default: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER }, flags: { [ID]: { teamId: team.id } },
+        prototypeToken: { name: team.name, actorLink: true, disposition: 1, displayName: CONST.TOKEN_DISPLAY_MODES.HOVER, texture: { src: img } }
+      });
+      await dispatch("setTeamActor", { teamId: team.id, actorId: actor.id });
+      return actor.id;
+    }
+    default: return dispatch(action, a);
   }
 }
 const act = (action, args) => request(action, args).catch(e => { notify(e.message, "warn"); });
@@ -251,6 +245,38 @@ async function confirm(title, text) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Where a Team is, and what settlement-core knows about that tile */
+function tileInfo(team) {
+  const loc = team.location; if (!loc?.hexKey) return null;
+  const scene = game.scenes.get(loc.sceneId);
+  const info = { key: loc.hexKey, scene: scene?.name || "", tile: null, dcs: null, security: null, terrain: "" };
+  if (!core) return info;
+  try {
+    info.tile = core.getTile(loc.sceneId, loc.hexKey);
+    if (info.tile) {
+      info.dcs = core.tileDCs(loc.sceneId, loc.hexKey);
+      info.security = core.tileSecurity(loc.sceneId, loc.hexKey);
+      info.terrain = core.get("terrains", info.tile.terrain)?.label || info.tile.terrain || "";
+    }
+  } catch (e) { console.warn(`${ID} | could not read the tile from settlement-core`, e); }
+  return info;
+}
+/** Hex key ("row,col") under a token's centre, the same key the tile modules use. */
+function tokenHexKey(token) {
+  const scene = token.parent, grid = scene?.grid; if (!grid?.getOffset) return "";
+  const size = grid.size || scene.dimensions?.size || 100;
+  const o = grid.getOffset({ x: token.x + (token.width || 1) * size / 2, y: token.y + (token.height || 1) * size / 2 });
+  return Number.isFinite(o?.i) && Number.isFinite(o?.j) ? `${o.i},${o.j}` : "";
+}
+function trackToken(token) {
+  if (!host() || !token?.actorId) return;
+  const team = Object.values(getState().teams).find(x => x.actorId && x.actorId === token.actorId); if (!team) return;
+  let key = ""; try { key = tokenHexKey(token); } catch (e) { console.warn(`${ID} | could not work out the token's hex`, e); }
+  if (!key || (team.location.hexKey === key && team.location.sceneId === token.parent.id)) return;
+  request("setLocation", { teamId: team.id, sceneId: token.parent.id, hexKey: key }).catch(e => console.warn(`${ID} | location not saved`, e));
+}
+
+/* ------------------------------------------------------------------ */
 /* The Teams window */
 const { ApplicationV2 } = foundry.applications.api;
 class TeamsApp extends ApplicationV2 {
@@ -278,6 +304,7 @@ class TeamsApp extends ApplicationV2 {
       placeToken(_e, t) { placeTeamToken(t.dataset.team).catch(err => notify(err.message, "warn")); },
       teamRoll(_e, t) { const dc = Number(this.element.querySelector(`[name="dc-${t.dataset.team}"]`)?.value); teamRoll(t.dataset.team, t.dataset.skill, dc).catch(err => notify(err.message, "warn")); },
       portrait(_e, t) { showPortrait(t.dataset.member); },
+      fillDC(_e, t) { const i = this.element.querySelector(`[name="dc-${t.dataset.team}"]`); if (i) i.value = t.dataset.dc; },
       refresh() { request("refresh").then(() => notify("Roster refreshed from the actor sheets."), e => notify(e.message, "warn")); },
       recovery() { weeklyRecovery().catch(e => notify(e.message, "warn")); },
       async resetWeek() { if (await confirm("New week", "Clear every Team's assigned activities and PC-led flags for a new week?")) act("resetWeek"); },
@@ -381,7 +408,11 @@ function skillTable(state, team) {
   const passive = slugs.map(s => `<td class="st-roll st-passive" data-action="passive" data-team="${esc(team.id)}" data-skill="${esc(s.slug)}" title="Post Passive ${esc(s.label)} to chat">${passiveFor(state, team.id, s.slug).total}</td>`).join("");
   const kit = C.activeToolkit(team);
   const rollRow = slugs.map(s => `<td class="st-roll st-passive" data-action="teamRoll" data-team="${esc(team.id)}" data-skill="${esc(s.slug)}" title="Roll ${esc(s.label)} for the Team${team.leaderId ? " and its Leader" : ""}">${sign(C.teamSkillMod(state, team.id, s.slug) - team.injuries + (kit?.uses || 0))}</td>`).join("");
-  return `<div class="st-row"><label>DC to compare against <input type="number" name="dc-${esc(team.id)}" min="0" max="60" placeholder="e.g. 19"></label><span class="st-muted">Click a person's modifier to roll for them alone. <strong>Team roll</strong> rolls the best member${team.leaderId ? " and the Leader (higher counts; two successes make a critical)" : ""}. <strong>Passive Score</strong> posts without a roll. ${kit ? `Toolkit in use: ${esc(kit.name)} ${sign(kit.uses)}, 1 Use per Team roll or Passive check.` : ""}</span></div>
+  const info = tileInfo(team), quick = [];
+  if (info?.dcs) for (const [k, label] of [["travel", "Travel"], ["explore", "Explore"], ["forage", "Forage"]]) if (info.dcs[k] !== null && info.dcs[k] !== undefined) quick.push([label, info.dcs[k]]);
+  if (core?.activityDC) for (const [k, label] of [["work", "Work"], ["improve", "Improve"], ["recover", "Recover"]]) quick.push([label, core.activityDC(k) + (k === "recover" ? team.injuries : 0)]);
+  const fills = quick.map(([label, dc]) => `<button type="button" data-action="fillDC" data-team="${esc(team.id)}" data-dc="${dc}" title="Use this DC">${label} ${dc}</button>`).join("");
+  return `<div class="st-row"><label>DC to compare against <input type="number" name="dc-${esc(team.id)}" min="0" max="60" placeholder="e.g. 25"></label>${fills}</div><div class="st-row"><span class="st-muted">Click a person's modifier to roll for them alone. <strong>Team roll</strong> rolls the best member${team.leaderId ? " and the Leader (higher counts; two successes make a critical)" : ""}. <strong>Passive Score</strong> posts without a roll. ${kit ? `Toolkit in use: ${esc(kit.name)} ${sign(kit.uses)}, 1 Use per Team roll or Passive check.` : ""}</span></div>
     <div class="st-scroll"><table class="st-skills"><thead><tr><th></th>${head}</tr></thead><tbody>${rows}</tbody><tfoot><tr><th>Team roll</th>${rollRow}</tr><tr><th>Passive Score</th>${passive}</tr></tfoot></table></div>`;
 }
 function stashBlock(state, team) {
@@ -415,6 +446,8 @@ function teamCard(app, state, team) {
       <label title="A PC is leading this Team this week: it can critically succeed"><input type="checkbox" ${team.pcLed ? "checked" : ""} data-change="pcLed" data-team="${esc(team.id)}" ${can("setPcLed") ? "" : "disabled"}> PC-led</label></div>
     <div class="st-row">${assignments || `<span class="st-muted">No activity assigned.</span>`}
       ${manage ? `<select data-change="assign" data-team="${esc(team.id)}"><option value="">Assign activity…</option>${choices}</select>` : ""}</div>
+    ${(() => { const i = tileInfo(team); if (!i) return ""; const d = i.dcs;
+      return `<div class="st-row st-muted"><i class="fa-solid fa-location-dot"></i> Hex ${esc(i.key)}${i.scene ? ` on ${esc(i.scene)}` : ""}${i.terrain ? ` · ${esc(i.terrain)}` : ""}${d ? (d.impassable ? ` · impassable without ${esc(d.impassable)}` : ` · Travel ${d.travel} · Explore ${d.explore} · Forage ${d.forage}`) : (core ? " · no tile data in Settlement Core yet" : "")}${i.security !== null && i.tile ? ` · Security ${i.security}` : ""}</div>`; })()}
     <div class="st-leaderslot">${leader ? chip(state, leader, team.id) : `<span class="st-muted"><i class="fa-regular fa-star"></i> No Leader. Move a Leader here.</span>`}</div>
     <div class="st-members">${team.memberIds.map(id => chip(state, state.members[id], team.id)).join("") || `<span class="st-muted">Drag people here.</span>`}</div>
     ${det("skills", `Skills and Passive Scores`, skillTable(state, team))}
@@ -463,12 +496,41 @@ function openApp() { app ??= new TeamsApp(); app.render(true); return app; }
 const rerender = () => { if (app?.rendered) app.render(); Hooks.callAll("settlementTeams.changed", getState()); };
 
 /* ------------------------------------------------------------------ */
+/* settlement-core link: Teams keeps its data in core's store and writes through core's pipeline. */
+Hooks.once("settlementCore.register", api => {
+  try {
+    api.registerAction(CORE_ACTION, { permission: "player", run(s, a, ctx) {
+      const state = C.validateState(s.modules[ID]?.public?.state ?? {});
+      const result = C.apply(state, a.action, a.args || {}, { isGM: !!ctx.isGM, allows: key => !!setting(key) });
+      state.revision++;
+      s.modules[ID] = { public: { state: C.validateState(state) }, gm: s.modules[ID]?.gm || {} };
+      return result;
+    } });
+  } catch (e) { console.error(`${ID} | could not register with settlement-core`, e); }
+});
+Hooks.on("settlementCore.changed", () => { if (core) rerender(); });
+/** Runs once core has loaded its data: switch to it, and carry any standalone data across the first time. */
+Hooks.once("settlementCore.ready", async () => {
+  core = findCore(); if (!core) return;
+  if (host()) {
+    const old = C.validateState(foundry.utils.deepClone(setting("state"))), now = getState();
+    const empty = s => !Object.keys(s.teams).length && !Object.keys(s.members).length;
+    if (empty(now) && !empty(old)) {
+      try { const n = await dispatch("importState", { state: old }); notify(`Settlement Teams: moved ${n} Team(s) and the roster into Settlement Core.`); }
+      catch (e) { console.error(e); notify(`Settlement Teams could not move its data into Settlement Core: ${e.message}`, "error"); }
+    }
+  }
+  rerender();
+});
+
+/* ------------------------------------------------------------------ */
 Hooks.once("init", () => {
   game.settings.register(ID, "state", { scope: "world", config: false, type: Object, default: C.blankState(), onChange: rerender });
   game.settings.register(ID, "playersCanManage", { name: "Players can manage Teams", hint: "Players may move people between Teams and assign weekly activities.", scope: "world", config: true, type: Boolean, default: true, onChange: rerender });
   game.settings.register(ID, "playersCanEditStash", { name: "Players can edit Stashes", scope: "world", config: true, type: Boolean, default: true, onChange: rerender });
   game.modules.get(ID).api = {
-    open: openApp, getState,
+    open: openApp, getState, usingCore: () => !!core,
+    getTileInfo: teamId => { const tm = getState().teams[teamId]; return tm ? tileInfo(tm) : null; },
     getTeams: () => { const s = getState(); return s.order.map(id => s.teams[id]); },
     getTeam: id => getState().teams[id] || null,
     getMembers: teamId => { const s = getState(), t = s.teams[teamId]; return t ? [t.leaderId, ...t.memberIds].map(id => s.members[id]).filter(Boolean) : []; },
@@ -488,7 +550,12 @@ Hooks.once("init", () => {
 });
 Hooks.once("ready", () => {
   game.socket.on(CHANNEL, onSocket);
+  core = findCore();
+  if (!core && gm()) notify("Settlement Teams: Settlement Core 0.3.0 or later is not active, so Teams is using its own storage and has no tile information.", "warn");
   if (!gm()) return;
+  // A Team's location follows its token.
+  Hooks.on("createToken", token => trackToken(token));
+  Hooks.on("updateToken", (token, change) => { if ("x" in change || "y" in change) trackToken(token); });
   // Keep the published summaries in step with the actor sheets.
   // A skill change can arrive as an actor update or as a change to one of its items (PF2e Lores and many NPC skills are items).
   let timer = null;
