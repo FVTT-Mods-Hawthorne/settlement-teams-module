@@ -16,7 +16,7 @@ const DEGREE_LABEL = { criticalSuccess: "Critical Success", success: "Success", 
 const PLAYER_ACTIONS = {
   moveMember: "playersCanManage", assign: "playersCanManage", unassign: "playersCanManage", setPcLed: "playersCanManage",
   stashAdd: "playersCanEditStash", stashUpdate: "playersCanEditStash", stashRemove: "playersCanEditStash",
-  stashMove: "playersCanEditStash", useToolkit: "playersCanEditStash"
+  stashMove: "playersCanEditStash", spendToolkit: "playersCanEditStash"
 };
 const can = action => gm() || (PLAYER_ACTIONS[action] ? !!setting(PLAYER_ACTIONS[action]) : false);
 
@@ -36,11 +36,14 @@ function snapshotActor(actor, old = {}) {
   return {
     id: actor.id, actorUuid: actor.uuid, alias,
     name: alias ? "" : actor.name,                       // an alias keeps the real name off players' clients
-    img: setting("showPortraits") && !alias ? (actor.img || "") : "",
+    img: actor.img || "",                                // portraits are always shown; an alias hides only the name
     level: Number(actor.system?.details?.level?.value ?? actor.level ?? 0) || 0, skills
   };
 }
+// Sync lookup: a full actor for world actors, only a name/img index entry for compendium actors.
 const actorOf = member => { try { return member?.actorUuid ? fromUuidSync(member.actorUuid) : null; } catch { return null; } };
+// Async lookup: always the full actor, loaded from its compendium when needed.
+const loadActor = async member => { try { return member?.actorUuid ? await fromUuid(member.actorUuid) : null; } catch { return null; } };
 const displayName = member => {
   if (!member) return "—";
   if (gm()) { const a = actorOf(member); const real = a?.name || member.name; return member.alias ? `${real} (${member.alias})` : real; }
@@ -73,14 +76,31 @@ async function perform(action, a = {}, sender = game.user) {
   switch (action) {
     case "addTeam": return mutate(s => C.addTeam(s, a.name));
     case "removeTeam": return mutate(s => C.removeTeam(s, a.teamId));
-    case "renameTeam": return mutate(s => C.renameTeam(s, a.teamId, a.name));
+    case "renameTeam": return mutate(async s => {
+      C.renameTeam(s, a.teamId, a.name);
+      const actor = game.actors.get(s.teams[a.teamId].actorId);
+      if (actor) await actor.update({ name: s.teams[a.teamId].name, "prototypeToken.name": s.teams[a.teamId].name }).catch(() => {});
+    });
+    case "ensureTeamActor": return mutate(async s => {
+      const team = s.teams[a.teamId]; if (!team) throw Error("Unknown team");
+      if (team.actorId && game.actors.get(team.actorId)) return team.actorId;
+      const types = Object.keys(CONFIG.Actor?.dataModels ?? {}).concat(game.documentTypes?.Actor ?? []).filter(x => x !== "base");
+      const type = types.includes("npc") ? "npc" : types[0];
+      const folder = game.folders.find(f => f.type === "Actor" && f.getFlag(ID, "teams")) ?? await Folder.create({ name: "Teams", type: "Actor", flags: { [ID]: { teams: true } } });
+      const img = "icons/svg/mystery-man.svg";
+      const actor = await Actor.create({
+        name: team.name, type, img, folder: folder.id, ownership: { default: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER }, flags: { [ID]: { teamId: team.id } },
+        prototypeToken: { name: team.name, actorLink: true, disposition: 1, displayName: CONST.TOKEN_DISPLAY_MODES.HOVER, texture: { src: img } }
+      });
+      team.actorId = actor.id; return actor.id;
+    });
     case "moveMember": return mutate(s => C.moveMember(s, a.memberId, a.teamId || null));
     case "removeMember": return mutate(s => C.removeMember(s, a.memberId));
     case "setLeader": return mutate(s => C.setLeaderFlag(s, a.memberId, a.leader));
-    case "setAlias": return mutate(s => {
+    case "setAlias": return mutate(async s => {
       const m = s.members[a.memberId]; if (!m) throw Error("Unknown member");
       m.alias = String(a.alias || "").slice(0, 80);
-      const actor = actorOf(m); if (actor) Object.assign(m, snapshotActor(actor, m));
+      const actor = await loadActor(m); if (actor) Object.assign(m, snapshotActor(actor, m));
     });
     case "addActors": return mutate(async s => {
       let n = 0;
@@ -91,8 +111,8 @@ async function perform(action, a = {}, sender = game.user) {
       }
       return n;
     });
-    case "refresh": return mutate(s => {
-      for (const m of Object.values(s.members)) { const actor = actorOf(m); if (actor) Object.assign(m, snapshotActor(actor, m)); }
+    case "refresh": return mutate(async s => {
+      for (const m of Object.values(s.members)) { const actor = await loadActor(m); if (actor) Object.assign(m, snapshotActor(actor, m)); }
     });
     case "setInjuries": return mutate(s => C.setInjuries(s, a.teamId, a.injuries));
     case "adjustInjuries": return mutate(s => C.setInjuries(s, a.teamId, (s.teams[a.teamId]?.injuries || 0) + Number(a.delta || 0)));
@@ -108,12 +128,7 @@ async function perform(action, a = {}, sender = game.user) {
     case "stashUpdate": return mutate(s => C.stashUpdate(s, a.teamId, a.itemId, a.patch || {}));
     case "stashRemove": return mutate(s => C.stashRemove(s, a.teamId, a.itemId));
     case "stashMove": return mutate(s => C.stashMove(s, a.teamId, a.itemId, a.toTeamId));
-    case "useToolkit": return mutate(s => {
-      const bonus = C.useToolkit(s, a.teamId, a.itemId);
-      const team = s.teams[a.teamId], item = team.stash.find(i => i.id === a.itemId);
-      ChatMessage.create({ speaker: { alias: team.name }, content: `<p><strong>${esc(team.name)}</strong> uses <strong>${esc(item.name)}</strong>: ${sign(bonus)} item bonus. ${item.uses} Use(s) left.</p>` });
-      return bonus;
-    });
+    case "spendToolkit": return mutate(s => C.spendToolkit(s, a.teamId));
     default: throw Error(`Unknown action ${action}`);
   }
 }
@@ -149,28 +164,73 @@ async function rollSkill(memberId, slug, event) {
   const state = getState(), m = state.members[memberId], sk = m?.skills?.[slug];
   if (!sk) return;
   if (gm()) {
-    const actor = actorOf(m), stat = slug === "perception" ? actor?.perception : actor?.skills?.[slug];
+    const actor = await loadActor(m), stat = slug === "perception" ? actor?.perception : actor?.skills?.[slug];
     if (typeof stat?.roll === "function") { try { await stat.roll({ event }); return; } catch (e) { console.warn(`${ID} system roll failed, using a plain roll`, e); } }
   }
   const roll = await new Roll("1d20 + @mod", { mod: sk.mod }).evaluate();
   await roll.toMessage({ speaker: { alias: displayName(m) }, flavor: `${esc(sk.label)} check (${sign(sk.mod)})` });
 }
-function passiveFor(state, teamId, slug, toolkit = 0) {
-  return C.passiveScore(state, teamId, slug, { method: setting("teamSkillMethod"), leaderMode: setting("leaderMode"), toolkit });
+const passiveFor = (state, teamId, slug) => C.passiveScore(state, teamId, slug);
+const skillLabel = (state, slug) => C.skillSlugs(state).find(s => s.slug === slug)?.label || slug;
+/** Spend 1 Use of the Team's toolkit in use, if it has one. Returns { bonus, name, left } or null. Never blocks a check. */
+async function spendKit(team) {
+  if (!C.activeToolkit(team)) return null;
+  try { return await request("spendToolkit", { teamId: team.id }); } catch (e) { notify(`Toolkit not applied: ${e.message}`, "warn"); return null; }
 }
+const kitLine = kit => (kit ? `<p><small>${esc(kit.name)}: ${sign(kit.bonus)} item bonus, ${kit.left} Use(s) left.</small></p>` : "");
 async function postPassive(teamId, slug, dc) {
   const state = getState(), team = state.teams[teamId]; if (!team) return;
-  const label = C.skillSlugs(state).find(s => s.slug === slug)?.label || slug;
-  const p = passiveFor(state, teamId, slug);
+  const kit = await spendKit(team);
+  const p = C.passiveScore(state, teamId, slug, { toolkit: kit?.bonus || 0 });
   const parts = [`10`, `skill ${sign(p.parts.skill)}`];
-  if (p.parts.leader) parts.push(`leader ${sign(p.parts.leader)}`);
+  if (p.parts.toolkit) parts.push(`toolkit ${sign(p.parts.toolkit)}`);
   if (p.parts.injuries) parts.push(`injuries ${p.parts.injuries}`);
   let result = "";
   if (Number.isFinite(dc) && dc > 0) {
     const d = C.degree(p.total, dc, { canCrit: team.pcLed });
-    result = `<p>vs DC ${dc}: <strong>${DEGREE_LABEL[d]}</strong>${!team.pcLed && p.total >= dc + 10 ? " (no critical success without a PC leading)" : ""}</p>`;
+    result = `<p>vs DC ${dc}: <strong>${DEGREE_LABEL[d]}</strong>${!team.pcLed && p.total >= dc + 10 ? " (no critical success without someone leading)" : ""}</p>`;
   }
-  await ChatMessage.create({ speaker: { alias: team.name }, content: `<p><strong>${esc(team.name)}</strong> Passive ${esc(label)}: <strong>${p.total}</strong> <small>(${parts.join(", ")})</small></p>${result}<p><small>Toolkit and other bonuses not included.</small></p>` });
+  await ChatMessage.create({ speaker: { alias: team.name }, content: `<p><strong>${esc(team.name)}</strong> Passive ${esc(skillLabel(state, slug))}: <strong>${p.total}</strong> <small>(${parts.join(", ")})</small></p>${result}${kitLine(kit)}` });
+}
+/** The Team rolls its best member's modifier. With a Leader attached, the Leader rolls too: higher counts, two successes make a critical. */
+async function teamRoll(teamId, slug, dc) {
+  const state = getState(), team = state.teams[teamId]; if (!team) return;
+  const label = skillLabel(state, slug), hasDC = Number.isFinite(dc) && dc > 0;
+  const kit = await spendKit(team);
+  const mod = C.teamSkillMod(state, teamId, slug) - team.injuries + (kit?.bonus || 0);
+  const one = async m => { const r = await new Roll("1d20").evaluate(); const die = r.total; return { die, total: die + m, mod: m, degree: hasDC ? C.rollDegree(die + m, die, dc) : null }; };
+  const t = await one(mod);
+  const leader = state.members[team.leaderId], lmod = C.leaderSkillMod(state, teamId, slug);
+  const l = leader && lmod !== null ? await one(lmod) : null;
+  const line = (who, r) => `<p>${esc(who)}: d20 (${r.die}) ${sign(r.mod)} = <strong>${r.total}</strong>${r.degree ? ` — ${DEGREE_LABEL[r.degree]}` : ""}</p>`;
+  let result = "";
+  if (hasDC) {
+    const final = l ? C.combineDegrees(t.degree, l.degree) : (team.pcLed ? t.degree : C.capUnled(t.degree));
+    const why = l ? (final === "criticalSuccess" && t.degree !== "criticalSuccess" && l.degree !== "criticalSuccess" ? " (two successes)" : " (higher of the two)")
+      : (!team.pcLed && t.degree === "criticalSuccess" ? " (no critical success without someone leading)" : "");
+    result = `<p>vs DC ${dc}: <strong>${DEGREE_LABEL[final]}</strong>${why}</p>`;
+  } else if (l) result = `<p>Higher result: <strong>${Math.max(t.total, l.total)}</strong></p>`;
+  const parts = [`best member ${sign(C.teamSkillMod(state, teamId, slug))}`]; if (team.injuries) parts.push(`injuries -${team.injuries}`); if (kit) parts.push(`toolkit ${sign(kit.bonus)}`);
+  await ChatMessage.create({ speaker: { alias: team.name }, content: `<p><strong>${esc(team.name)}</strong> rolls ${esc(label)} <small>(${parts.join(", ")})</small></p>${line("Team", t)}${l ? line(displayName(leader), l) : ""}${result}${kitLine(kit)}` });
+}
+function showPortrait(memberId) {
+  const m = getState().members[memberId]; if (!m?.img) return notify("No portrait for this person.");
+  const title = displayName(m);
+  try { new foundry.applications.apps.ImagePopout({ src: m.img, window: { title } }).render(true); }
+  catch { try { new ImagePopout(m.img, { title }).render(true); } catch (e) { notify(`Could not open the portrait: ${e.message}`, "warn"); } }
+}
+async function placeTeamToken(teamId) {
+  if (!gm()) return;
+  if (!canvas?.scene) return notify("Open the scene you want the token on first.", "warn");
+  const actorId = await request("ensureTeamActor", { teamId }); const actor = game.actors.get(actorId);
+  if (!actor) return notify("Could not create the Team's actor.", "warn");
+  const existing = canvas.scene.tokens.find(tk => tk.actorId === actorId);
+  if (existing) { canvas.animatePan?.({ x: existing.x, y: existing.y }); return notify("This Team already has a token on this scene."); }
+  let pos = { x: canvas.stage?.pivot?.x ?? canvas.dimensions.width / 2, y: canvas.stage?.pivot?.y ?? canvas.dimensions.height / 2 };
+  try { pos = canvas.grid.getTopLeftPoint(pos); } catch { /* older grid API: use the raw point */ }
+  const td = await actor.getTokenDocument({ x: pos.x, y: pos.y });
+  await canvas.scene.createEmbeddedDocuments("Token", [td.toObject()]);
+  notify(`Placed a token for ${actor.name} at the centre of your view. Players can move it.`);
 }
 async function weeklyRecovery() {
   const state = getState();
@@ -201,11 +261,23 @@ class TeamsApp extends ApplicationV2 {
     actions: {
       addTeam() { const i = this.element.querySelector('[name="new-team"]'); act("addTeam", { name: i?.value || "New Team" }); },
       addFolder() {
-        const id = this.element.querySelector('[name="folder"]')?.value; const folder = game.folders.get(id);
-        if (!folder) return notify("Pick an Actor folder first.", "warn");
-        const actors = folder.contents ?? game.actors.filter(a => a.folder?.id === id);
-        request("addActors", { uuids: actors.map(a => a.uuid) }).then(n => notify(`Added or refreshed ${n} roster entries.`), e => notify(e.message, "warn"));
+        const value = this.element.querySelector('[name="folder"]')?.value || "";
+        if (!value) return notify("Pick a folder or compendium first.", "warn");
+        let uuids = [];
+        if (value.startsWith("pack|")) {
+          const [, packId, folderId] = value.split("|"); const pack = game.packs.get(packId);
+          if (!pack) return notify("That compendium is no longer available.", "warn");
+          uuids = [...pack.index].filter(e => !folderId || e.folder === folderId).map(e => e.uuid ?? `Compendium.${packId}.Actor.${e._id}`);
+        } else {
+          const folder = game.folders.get(value.slice(7)); if (!folder) return notify("That folder is no longer available.", "warn");
+          uuids = (folder.contents ?? game.actors.filter(a => a.folder?.id === folder.id)).map(a => a.uuid);
+        }
+        if (!uuids.length) return notify("Nothing in there to add.", "warn");
+        request("addActors", { uuids }).then(n => notify(`Added or refreshed ${n} roster entries.`), e => notify(e.message, "warn"));
       },
+      placeToken(_e, t) { placeTeamToken(t.dataset.team).catch(err => notify(err.message, "warn")); },
+      teamRoll(_e, t) { const dc = Number(this.element.querySelector(`[name="dc-${t.dataset.team}"]`)?.value); teamRoll(t.dataset.team, t.dataset.skill, dc).catch(err => notify(err.message, "warn")); },
+      portrait(_e, t) { showPortrait(t.dataset.member); },
       refresh() { request("refresh").then(() => notify("Roster refreshed from the actor sheets."), e => notify(e.message, "warn")); },
       recovery() { weeklyRecovery().catch(e => notify(e.message, "warn")); },
       async resetWeek() { if (await confirm("New week", "Clear every Team's assigned activities and PC-led flags for a new week?")) act("resetWeek"); },
@@ -215,10 +287,10 @@ class TeamsApp extends ApplicationV2 {
       unassign(_e, t) { act("unassign", { teamId: t.dataset.team, assignmentId: t.dataset.id }); },
       roll(e, t) { rollSkill(t.dataset.member, t.dataset.skill, e).catch(err => notify(err.message, "warn")); },
       passive(_e, t) { const dc = Number(this.element.querySelector(`[name="dc-${t.dataset.team}"]`)?.value); postPassive(t.dataset.team, t.dataset.skill, dc).catch(err => notify(err.message, "warn")); },
-      openSheet(_e, t) { if (gm()) actorOf(getState().members[t.dataset.member])?.sheet?.render(true); },
+      async openSheet(_e, t) { if (gm()) (await loadActor(getState().members[t.dataset.member]))?.sheet?.render(true); },
       stashAdd(_e, t) { const i = this.element.querySelector(`[name="stash-new-${t.dataset.team}"]`); if (i?.value) act("stashAdd", { teamId: t.dataset.team, item: { name: i.value, qty: 1 } }); },
       stashRemove(_e, t) { act("stashRemove", { teamId: t.dataset.team, itemId: t.dataset.id }); },
-      useToolkit(_e, t) { act("useToolkit", { teamId: t.dataset.team, itemId: t.dataset.id }); }
+      noop() {}
     }
   };
   openKeys = new Set();
@@ -239,6 +311,10 @@ class TeamsApp extends ApplicationV2 {
       e.dataTransfer.setData("text/plain", JSON.stringify({ type: "st-member", id: chip.dataset.dragMember }));
     });
     el.addEventListener("dragover", e => { if (e.target.closest?.("[data-drop-team]")) e.preventDefault(); });
+    el.addEventListener("dblclick", e => {
+      if (e.target.closest?.("select, input, button, a")) return;
+      const chip = e.target.closest?.("[data-member-chip]"); if (chip) showPortrait(chip.dataset.memberChip);
+    });
     el.addEventListener("drop", e => this.#onDrop(e));
   }
   #onChange(e) {
@@ -256,6 +332,7 @@ class TeamsApp extends ApplicationV2 {
       case "stashQty": return act("stashUpdate", { teamId, itemId: d.id, patch: { qty: Number(t.value) } });
       case "stashUses": return act("stashUpdate", { teamId, itemId: d.id, patch: { uses: Number(t.value) } });
       case "stashToolkit": return act("stashUpdate", { teamId, itemId: d.id, patch: { toolkit: t.checked } });
+      case "stashInUse": return act("stashUpdate", { teamId, itemId: d.id, patch: { inUse: t.checked } });
       case "stashMove": if (t.value) act("stashMove", { teamId, itemId: d.id, toTeamId: t.value }); return;
     }
   }
@@ -283,10 +360,11 @@ function chip(state, member, teamId) {
   const manage = can("moveMember");
   const options = [`<option value="">Unassigned</option>`, ...state.order.map(id => `<option value="${esc(id)}" ${id === teamId ? "selected" : ""}>${esc(state.teams[id].name)}</option>`)].join("");
   const img = member.img ? `<img src="${esc(member.img)}" alt="">` : `<span class="st-noimg"><i class="fa-solid fa-user"></i></span>`;
-  return `<div class="st-chip ${member.leader ? "st-leader" : ""}" ${manage ? `draggable="true" data-drag-member="${esc(member.id)}"` : ""}>
+  return `<div class="st-chip ${member.leader ? "st-leader" : ""}" data-member-chip="${esc(member.id)}" title="Double-click to see the portrait" ${manage ? `draggable="true" data-drag-member="${esc(member.id)}"` : ""}>
     ${img}
-    <div class="st-chip-text"><strong ${gm() ? `data-action="openSheet" data-member="${esc(member.id)}" class="st-link"` : ""}>${member.leader ? `<i class="fa-solid fa-star" title="Leader"></i> ` : ""}${esc(displayName(member))}</strong>
+    <div class="st-chip-text"><strong>${member.leader ? `<i class="fa-solid fa-star" title="Leader"></i> ` : ""}${esc(displayName(member))}</strong>
       <small>Lvl ${member.level}${topSkills(member) ? ` · ${topSkills(member)}` : ""}</small></div>
+    ${gm() ? `<a data-action="openSheet" data-member="${esc(member.id)}" title="Open sheet"><i class="fa-solid fa-id-card"></i></a>` : ""}
     ${manage ? `<select data-change="move" data-member="${esc(member.id)}" title="Move to a Team">${options}</select>` : ""}
   </div>`;
 }
@@ -301,8 +379,10 @@ function skillTable(state, team) {
     return sk ? `<td class="st-roll ${sk.mod === best[s.slug] ? "st-best" : ""}" data-action="roll" data-member="${esc(p.id)}" data-skill="${esc(s.slug)}" title="Roll ${esc(s.label)}">${sign(sk.mod)}</td>` : `<td class="st-muted">—</td>`;
   }).join("")}</tr>`).join("");
   const passive = slugs.map(s => `<td class="st-roll st-passive" data-action="passive" data-team="${esc(team.id)}" data-skill="${esc(s.slug)}" title="Post Passive ${esc(s.label)} to chat">${passiveFor(state, team.id, s.slug).total}</td>`).join("");
-  return `<div class="st-row"><label>DC to compare against <input type="number" name="dc-${esc(team.id)}" min="0" max="60" placeholder="e.g. 19"></label><span class="st-muted">Click a modifier to roll for that person. Click a Passive Score to post it (and the result against the DC) to chat.</span></div>
-    <div class="st-scroll"><table class="st-skills"><thead><tr><th></th>${head}</tr></thead><tbody>${rows}</tbody><tfoot><tr><th>Passive Score</th>${passive}</tr></tfoot></table></div>`;
+  const kit = C.activeToolkit(team);
+  const rollRow = slugs.map(s => `<td class="st-roll st-passive" data-action="teamRoll" data-team="${esc(team.id)}" data-skill="${esc(s.slug)}" title="Roll ${esc(s.label)} for the Team${team.leaderId ? " and its Leader" : ""}">${sign(C.teamSkillMod(state, team.id, s.slug) - team.injuries + (kit?.uses || 0))}</td>`).join("");
+  return `<div class="st-row"><label>DC to compare against <input type="number" name="dc-${esc(team.id)}" min="0" max="60" placeholder="e.g. 19"></label><span class="st-muted">Click a person's modifier to roll for them alone. <strong>Team roll</strong> rolls the best member${team.leaderId ? " and the Leader (higher counts; two successes make a critical)" : ""}. <strong>Passive Score</strong> posts without a roll. ${kit ? `Toolkit in use: ${esc(kit.name)} ${sign(kit.uses)}, 1 Use per Team roll or Passive check.` : ""}</span></div>
+    <div class="st-scroll"><table class="st-skills"><thead><tr><th></th>${head}</tr></thead><tbody>${rows}</tbody><tfoot><tr><th>Team roll</th>${rollRow}</tr><tr><th>Passive Score</th>${passive}</tr></tfoot></table></div>`;
 }
 function stashBlock(state, team) {
   const edit = can("stashUpdate"), dis = edit ? "" : "disabled";
@@ -312,7 +392,7 @@ function stashBlock(state, team) {
     <td><input type="number" min="0" value="${i.qty}" data-change="stashQty" data-team="${esc(team.id)}" data-id="${esc(i.id)}" ${dis}></td>
     <td><input type="checkbox" ${i.toolkit ? "checked" : ""} data-change="stashToolkit" data-team="${esc(team.id)}" data-id="${esc(i.id)}" ${dis} title="Toolkit: item bonus equals its Uses"></td>
     <td>${i.toolkit ? `<input type="number" min="0" max="99" value="${i.uses}" data-change="stashUses" data-team="${esc(team.id)}" data-id="${esc(i.id)}" ${dis}>` : ""}</td>
-    <td>${i.toolkit && edit ? `<button type="button" data-action="useToolkit" data-team="${esc(team.id)}" data-id="${esc(i.id)}" ${i.uses > 0 ? "" : "disabled"}>Use (${sign(i.uses)})</button>` : ""}</td>
+    <td>${i.toolkit ? `<label title="While ticked, Team rolls and Passive checks add its Uses as an item bonus and spend 1 Use each"><input type="checkbox" ${i.inUse ? "checked" : ""} ${i.uses > 0 ? "" : "disabled"} data-change="stashInUse" data-team="${esc(team.id)}" data-id="${esc(i.id)}" ${dis}> Use (${sign(i.uses)})</label>` : ""}</td>
     <td>${edit && others ? `<select data-change="stashMove" data-team="${esc(team.id)}" data-id="${esc(i.id)}"><option value="">Give to…</option>${others}</select>` : ""}</td>
     <td>${edit ? `<button type="button" class="st-x" data-action="stashRemove" data-team="${esc(team.id)}" data-id="${esc(i.id)}" title="Remove"><i class="fa-solid fa-xmark"></i></button>` : ""}</td></tr>`).join("");
   return `${team.stash.length ? `<table class="st-stash"><thead><tr><th>Item</th><th>Qty</th><th>Toolkit</th><th>Uses</th><th></th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="st-muted">Empty.</p>`}
@@ -328,6 +408,7 @@ function teamCard(app, state, team) {
   return `<article class="st-team" data-drop-team="${esc(team.id)}">
     <header>${gm() ? `<input class="st-name" type="text" value="${esc(team.name)}" data-change="rename" data-team="${esc(team.id)}">` : `<h3>${esc(team.name)}</h3>`}
       <span class="st-pips" title="Injuries: each is -1 to every Passive Score">${pips}</span>
+      ${gm() ? `<button type="button" class="st-x" data-action="placeToken" data-team="${esc(team.id)}" title="Place this Team's token on the current scene"><i class="fa-solid fa-location-dot"></i></button>` : ""}
       ${gm() ? `<button type="button" class="st-x" data-action="removeTeam" data-team="${esc(team.id)}" title="Delete Team"><i class="fa-solid fa-trash"></i></button>` : ""}</header>
     <div class="st-row st-actions"><strong>Actions ${spent}/${budget}</strong>
       <label title="Starts the week on or next to a Secure tile: +1 free action"><input type="checkbox" ${team.nearSecure ? "checked" : ""} data-change="nearSecure" data-team="${esc(team.id)}" ${gm() ? "" : "disabled"}> Near Secure</label>
@@ -343,20 +424,28 @@ function teamCard(app, state, team) {
 }
 function rosterAdmin(app, state) {
   const rows = Object.values(state.members).sort((a, b) => displayName(a).localeCompare(displayName(b))).map(m => `<tr>
-    <td>${esc(actorOf(m)?.name || m.name)}</td>
+    <td>${esc(actorOf(m)?.name || m.name)}${m.actorUuid.startsWith("Compendium.") ? ` <i class="fa-solid fa-book" title="From a compendium"></i>` : ""}</td>
     <td><input type="text" value="${esc(m.alias)}" placeholder="shown to players instead of the name" data-change="alias" data-member="${esc(m.id)}"></td>
     <td><input type="checkbox" ${m.leader ? "checked" : ""} data-change="leader" data-member="${esc(m.id)}"></td>
     <td>${esc(C.teamOf(state, m.id)?.name || "—")}</td>
     <td><button type="button" class="st-x" data-action="removeMember" data-member="${esc(m.id)}" title="Remove from roster"><i class="fa-solid fa-xmark"></i></button></td></tr>`).join("");
-  const folders = game.folders.filter(f => f.type === "Actor").map(f => `<option value="${f.id}">${esc(f.name)}</option>`).join("");
-  return `<details class="st-admin" data-open="admin" ${app.openKeys.has("admin") ? "open" : ""}><summary>GM: roster and week tools</summary>
-    <div class="st-row"><input type="text" name="new-team" placeholder="Team name"><button type="button" data-action="addTeam">Add Team</button>
-      <select name="folder"><option value="">Actor folder…</option>${folders}</select><button type="button" data-action="addFolder">Add folder to roster</button></div>
-    <div class="st-row"><button type="button" data-action="refresh" title="Re-read names, levels and skills from the actor sheets">Refresh from sheets</button>
+  const folders = game.folders.filter(f => f.type === "Actor").map(f => `<option value="folder|${f.id}">${esc(f.name)}</option>`).join("");
+  const packs = game.packs.filter(p => p.documentName === "Actor").map(p => {
+    const label = p.metadata?.label || p.title || p.collection;
+    const inner = [...(p.folders ?? [])].map(f => `<option value="pack|${esc(p.collection)}|${f.id}">${esc(label)} / ${esc(f.name)}</option>`).join("");
+    return `<option value="pack|${esc(p.collection)}|">${esc(label)} (whole compendium)</option>${inner}`;
+  }).join("");
+  const count = Object.keys(state.members).length;
+  return `<section class="st-admin">
+    <div class="st-row"><strong>GM tools</strong><input type="text" name="new-team" placeholder="Team name"><button type="button" data-action="addTeam">Add Team</button>
+      <select name="folder"><option value="">Add people from…</option>${folders ? `<optgroup label="Actor folders">${folders}</optgroup>` : ""}${packs ? `<optgroup label="Compendiums (not imported)">${packs}</optgroup>` : ""}</select><button type="button" data-action="addFolder">Add to roster</button></div>
+    <div class="st-row"><button type="button" data-action="refresh" title="Re-read names, levels, portraits and skills from the actor sheets">Refresh from sheets</button>
       <button type="button" data-action="recovery">Weekly Injury recovery</button><button type="button" data-action="resetWeek">Start new week</button>
-      <span class="st-muted">Week ${state.week}. Drag actors from the sidebar onto a Team or the Unassigned list to add them.</span></div>
-    ${rows ? `<table class="st-roster"><thead><tr><th>Actor</th><th>Alias</th><th>Leader</th><th>Team</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : ""}
-  </details>`;
+      <span class="st-muted">Week ${state.week}. You can also drag actors from the sidebar or a compendium onto a Team or the Unassigned list.</span></div>
+    <details data-open="roster" ${app.openKeys.has("roster") ? "open" : ""}><summary>Actor roster (${count})</summary>
+      ${rows ? `<table class="st-roster"><thead><tr><th>Actor</th><th>Alias</th><th>Leader</th><th>Team</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="st-muted">Nobody yet.</p>`}
+    </details>
+  </section>`;
 }
 function renderApp(app) {
   const state = getState();
@@ -376,18 +465,16 @@ const rerender = () => { if (app?.rendered) app.render(); Hooks.callAll("settlem
 /* ------------------------------------------------------------------ */
 Hooks.once("init", () => {
   game.settings.register(ID, "state", { scope: "world", config: false, type: Object, default: C.blankState(), onChange: rerender });
-  game.settings.register(ID, "teamSkillMethod", { name: "Team skill modifier", hint: "How a Team's own modifier in a skill is taken from its members.", scope: "world", config: true, type: String, default: "highest", choices: { highest: "Highest member", average: "Average of members", lowest: "Lowest member" }, onChange: rerender });
-  game.settings.register(ID, "leaderMode", { name: "Leader's contribution", hint: "How an attached Leader changes the Team's Passive Score.", scope: "world", config: true, type: String, default: "add", choices: { add: "Add the Leader's modifier to the Team's", higher: "Use whichever is higher", none: "No change" }, onChange: rerender });
   game.settings.register(ID, "playersCanManage", { name: "Players can manage Teams", hint: "Players may move people between Teams and assign weekly activities.", scope: "world", config: true, type: Boolean, default: true, onChange: rerender });
   game.settings.register(ID, "playersCanEditStash", { name: "Players can edit Stashes", scope: "world", config: true, type: Boolean, default: true, onChange: rerender });
-  game.settings.register(ID, "showPortraits", { name: "Show portraits to players", hint: "Applies the next time the roster is refreshed.", scope: "world", config: true, type: Boolean, default: true });
   game.modules.get(ID).api = {
     open: openApp, getState,
     getTeams: () => { const s = getState(); return s.order.map(id => s.teams[id]); },
     getTeam: id => getState().teams[id] || null,
     getMembers: teamId => { const s = getState(), t = s.teams[teamId]; return t ? [t.leaderId, ...t.memberIds].map(id => s.members[id]).filter(Boolean) : []; },
-    getPassiveScore: (teamId, slug, toolkit = 0) => passiveFor(getState(), teamId, slug, toolkit),
-    degree: C.degree, ACTIVITIES: C.ACTIVITIES,
+    getPassiveScore: (teamId, slug, toolkit) => C.passiveScore(getState(), teamId, slug, { toolkit }),
+    degree: C.degree, rollDegree: C.rollDegree, combineDegrees: C.combineDegrees, ACTIVITIES: C.ACTIVITIES,
+    teamRoll, placeToken: placeTeamToken, getTeamActor: teamId => game.actors.get(getState().teams[teamId]?.actorId) || null,
     actionBudget: teamId => { const t = getState().teams[teamId]; return t ? { budget: C.actionBudget(t), spent: C.actionsSpent(t) } : null; },
     moveMember: (memberId, teamId) => request("moveMember", { memberId, teamId }),
     assign: (teamId, activity, note) => request("assign", { teamId, activity, note }),
@@ -395,7 +482,7 @@ Hooks.once("init", () => {
     adjustInjuries: (teamId, delta) => request("adjustInjuries", { teamId, delta }),
     setNearSecure: (teamId, value) => request("setNearSecure", { teamId, value }),
     setLocation: (teamId, sceneId, hexKey) => request("setLocation", { teamId, sceneId, hexKey }),
-    useToolkit: (teamId, itemId) => request("useToolkit", { teamId, itemId }),
+    spendToolkit: teamId => request("spendToolkit", { teamId }),
     resetWeek: () => request("resetWeek"), refresh: () => request("refresh")
   };
 });
@@ -403,11 +490,14 @@ Hooks.once("ready", () => {
   game.socket.on(CHANNEL, onSocket);
   if (!gm()) return;
   // Keep the published summaries in step with the actor sheets.
+  // A skill change can arrive as an actor update or as a change to one of its items (PF2e Lores and many NPC skills are items).
   let timer = null;
-  Hooks.on("updateActor", actor => {
-    if (!host() || !getState().members[actor.id]) return;
-    clearTimeout(timer); timer = setTimeout(() => request("refresh").catch(() => {}), 1500);
-  });
+  const touched = actor => {
+    if (!actor || !host() || !getState().members[actor.id]) return;
+    clearTimeout(timer); timer = setTimeout(() => request("refresh").catch(e => console.warn(`${ID} | refresh failed`, e)), 1000);
+  };
+  Hooks.on("updateActor", actor => touched(actor));
+  for (const hook of ["createItem", "updateItem", "deleteItem"]) Hooks.on(hook, item => touched(item?.parent));
 });
 Hooks.on("getSceneControlButtons", controls => {
   const control = controls.tokens || controls.token || Object.values(controls).find(c => c?.tools);

@@ -35,13 +35,26 @@ test("team skill methods", () => {
   assert.equal(C.teamSkillMod(s, a, "nature", "lowest"), 3);
   assert.equal(C.teamSkillMod(s, a, "arcana"), 0);
 });
-test("passive score: leader modes, injuries, toolkit", () => {
-  const { s, a } = mk(); C.moveMember(s, "m1", a); C.moveMember(s, "L1", a);
-  assert.equal(C.passiveScore(s, a, "survival").total, 23);
-  assert.equal(C.passiveScore(s, a, "survival", { leaderMode: "higher" }).total, 17);
-  assert.equal(C.passiveScore(s, a, "survival", { leaderMode: "none" }).total, 17);
-  C.setInjuries(s, a, 9); assert.equal(s.teams[a].injuries, 4);
-  assert.equal(C.passiveScore(s, a, "survival", { leaderMode: "none", toolkit: 5 }).total, 18);
+test("passive score: highest member, injuries, toolkit in use; the Leader is not added", () => {
+  const { s, a } = mk(); C.moveMember(s, "m1", a); C.moveMember(s, "m2", a); C.moveMember(s, "L1", a);
+  assert.equal(C.passiveScore(s, a, "survival").total, 17);
+  C.setInjuries(s, a, 9); assert.equal(s.teams[a].injuries, 4); assert.equal(C.passiveScore(s, a, "survival").total, 13);
+  const id = C.stashAdd(s, a, { name: "BNA tools", toolkit: true, uses: 5 });
+  assert.equal(C.passiveScore(s, a, "survival").total, 13);                       // not in use yet
+  C.stashUpdate(s, a, id, { inUse: true }); assert.equal(C.passiveScore(s, a, "survival").total, 18);
+  assert.equal(C.passiveScore(s, a, "survival", { toolkit: 0 }).total, 13);
+});
+test("leading: both roll, higher counts, two successes make a critical", () => {
+  assert.equal(C.combineDegrees("success", "success"), "criticalSuccess");
+  assert.equal(C.combineDegrees("criticalSuccess", "success"), "criticalSuccess");
+  assert.equal(C.combineDegrees("criticalSuccess", "criticalSuccess"), "criticalSuccess");
+  assert.equal(C.combineDegrees("failure", "success"), "success");
+  assert.equal(C.combineDegrees("criticalFailure", "failure"), "failure");
+  assert.equal(C.combineDegrees("criticalFailure", "criticalSuccess"), "criticalSuccess");
+  assert.equal(C.rollDegree(25, 10, 25), "success"); assert.equal(C.rollDegree(35, 10, 25), "criticalSuccess");
+  assert.equal(C.rollDegree(26, 20, 25), "criticalSuccess"); assert.equal(C.rollDegree(24, 20, 25), "success");
+  assert.equal(C.rollDegree(26, 1, 25), "failure"); assert.equal(C.rollDegree(14, 5, 25), "criticalFailure");
+  assert.equal(C.capUnled("criticalSuccess"), "success"); assert.equal(C.capUnled("failure"), "failure");
 });
 test("degrees: no team crit unless PC-led", () => {
   assert.equal(C.degree(29, 19), "success"); assert.equal(C.degree(29, 19, { canCrit: true }), "criticalSuccess");
@@ -60,10 +73,14 @@ test("natural recovery", () => {
   assert.equal(C.applyRecovery(s, a, [14, 15, 3]), 1); assert.equal(s.teams[a].injuries, 2);
   assert.equal(C.applyRecovery(s, a, [20, 20]), 2); assert.equal(s.teams[a].injuries, 0);
 });
-test("toolkit bonus equals uses and counts down", () => {
-  const { s, a, b } = mk(); const id = C.stashAdd(s, a, { name: "BNA tools", toolkit: true, uses: 5 });
-  assert.equal(C.useToolkit(s, a, id), 5); assert.equal(C.useToolkit(s, a, id), 4);
-  C.stashUpdate(s, a, id, { uses: 0 }); assert.throws(() => C.useToolkit(s, a, id));
+test("toolkit in use: bonus equals Uses, each check spends one, switches off at zero", () => {
+  const { s, a, b } = mk(); const id = C.stashAdd(s, a, { name: "BNA tools", toolkit: true, uses: 2 });
+  assert.equal(C.spendToolkit(s, a), null);
+  C.stashUpdate(s, a, id, { inUse: true });
+  assert.deepEqual(C.spendToolkit(s, a), { bonus: 2, name: "BNA tools", left: 1 });
+  assert.deepEqual(C.spendToolkit(s, a), { bonus: 1, name: "BNA tools", left: 0 });
+  assert.equal(s.teams[a].stash[0].inUse, false); assert.equal(C.spendToolkit(s, a), null);
+  C.stashUpdate(s, a, id, { inUse: true }); assert.equal(s.teams[a].stash[0].inUse, false);   // no Uses left
   C.stashMove(s, a, id, b); assert.equal(s.teams[a].stash.length, 0); assert.equal(s.teams[b].stash[0].name, "BNA tools");
 });
 test("validateState repairs bad data", () => {

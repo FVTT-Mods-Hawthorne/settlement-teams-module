@@ -12,8 +12,7 @@ export const ACTIVITIES = [
   { id: "recover", name: "Recover", cost: 3, teams: true },
   { id: "aid", name: "Aid", cost: 1, teams: false }
 ];
-export const SKILL_METHODS = ["highest", "average", "lowest"];
-export const LEADER_MODES = ["add", "higher", "none"];
+export const DEGREES = ["criticalFailure", "failure", "success", "criticalSuccess"];
 
 export const uid = () => globalThis.crypto?.randomUUID?.() || `id-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 export const clampInt = (value, min = 0, max = 999999) => Math.max(min, Math.min(max, Math.trunc(Number(value) || 0)));
@@ -22,7 +21,7 @@ const text = (value, max = 200) => String(value ?? "").slice(0, max);
 export const blankState = () => ({ schema: 1, revision: 0, week: 0, teams: {}, order: [], members: {} });
 export const blankTeam = (id, name = "New Team") => ({
   id, name: text(name, 80) || "New Team", memberIds: [], leaderId: "", injuries: 0,
-  nearSecure: false, pcLed: false, location: { sceneId: "", hexKey: "" }, assignments: [], stash: [], notes: ""
+  nearSecure: false, pcLed: false, actorId: "", location: { sceneId: "", hexKey: "" }, assignments: [], stash: [], notes: ""
 });
 
 /** Normalize anything read from storage so the rest of the code can trust its shape. */
@@ -50,13 +49,13 @@ export function validateState(raw) {
     team.memberIds = [...new Set((team.memberIds || []).filter(m => members[m] && !members[m].leader))];
     team.leaderId = members[team.leaderId]?.leader ? team.leaderId : "";
     team.injuries = clampInt(team.injuries, 0, MAX_INJURIES);
-    team.nearSecure = !!team.nearSecure; team.pcLed = !!team.pcLed;
+    team.nearSecure = !!team.nearSecure; team.pcLed = !!team.pcLed; team.actorId = text(team.actorId, 40);
     team.location = { sceneId: text(team.location?.sceneId, 40), hexKey: text(team.location?.hexKey, 40) };
     team.assignments = (team.assignments || []).filter(a => ACTIVITIES.some(x => x.id === a?.activity))
       .map(a => ({ id: text(a.id || uid(), 60), activity: a.activity, note: text(a.note, 200) }));
     team.stash = (team.stash || []).filter(i => i && typeof i === "object").map(i => ({
       id: text(i.id || uid(), 60), name: text(i.name, 120) || "Item", qty: clampInt(i.qty, 0),
-      toolkit: !!i.toolkit, uses: clampInt(i.uses, 0, 99), img: text(i.img, 1000)
+      toolkit: !!i.toolkit, uses: clampInt(i.uses, 0, 99), inUse: !!i.inUse && !!i.toolkit && clampInt(i.uses, 0, 99) > 0, img: text(i.img, 1000)
     }));
     team.notes = text(team.notes, 5000);
     teams[id] = team;
@@ -134,24 +133,40 @@ export function leaderSkillMod(state, teamId, slug) {
   const mod = leader?.skills?.[slug]?.mod;
   return Number.isFinite(mod) ? mod : null;
 }
-/** Passive Score = 10 + team skill modifier + leader + toolkit + other bonus - injuries. */
-export function passiveScore(state, teamId, slug, { method = "highest", leaderMode = "add", toolkit = 0, bonus = 0 } = {}) {
-  const team = need(state, teamId);
-  const base = teamSkillMod(state, teamId, slug, method);
-  const lead = leaderSkillMod(state, teamId, slug);
-  let skill = base, leaderPart = 0;
-  if (lead !== null && leaderMode === "add") leaderPart = lead;
-  if (lead !== null && leaderMode === "higher") skill = Math.max(base, lead);
-  const total = 10 + skill + leaderPart + clampInt(toolkit, 0, 99) + clampInt(bonus, -99, 99) - team.injuries;
-  return { total, parts: { base: 10, skill, leader: leaderPart, toolkit: clampInt(toolkit, 0, 99), bonus: clampInt(bonus, -99, 99), injuries: -team.injuries } };
+/** The toolkit a Team has marked "in use": its item bonus equals its Uses. Item bonuses do not stack, so the best one counts. */
+export function activeToolkit(team) {
+  const kits = (team?.stash || []).filter(i => i.toolkit && i.inUse && i.uses > 0).sort((a, b) => b.uses - a.uses);
+  return kits[0] || null;
 }
-/** PF2e degrees of success for a fixed score. Teams cannot critically succeed unless PC-led. */
+/** Passive Score = 10 + the Team's skill modifier (its highest member) + toolkit in use + other bonus - injuries. */
+export function passiveScore(state, teamId, slug, { toolkit, bonus = 0 } = {}) {
+  const team = need(state, teamId);
+  const skill = teamSkillMod(state, teamId, slug, "highest");
+  const kit = toolkit === undefined ? (activeToolkit(team)?.uses || 0) : clampInt(toolkit, 0, 99);
+  const total = 10 + skill + kit + clampInt(bonus, -99, 99) - team.injuries;
+  return { total, parts: { base: 10, skill, toolkit: kit, bonus: clampInt(bonus, -99, 99), injuries: -team.injuries } };
+}
+/** PF2e degree for a fixed score. */
 export function degree(score, dc, { canCrit = false } = {}) {
   if (score >= dc + 10) return canCrit ? "criticalSuccess" : "success";
   if (score >= dc) return "success";
   if (score <= dc - 10) return "criticalFailure";
   return "failure";
 }
+/** PF2e degree for a d20 roll: by total, then one step better on a natural 20 and one step worse on a natural 1. */
+export function rollDegree(total, die, dc) {
+  let i = total >= dc + 10 ? 3 : total >= dc ? 2 : total <= dc - 10 ? 0 : 1;
+  if (die === 20) i = Math.min(3, i + 1); else if (die === 1) i = Math.max(0, i - 1);
+  return DEGREES[i];
+}
+/** Leading a Unit: both roll, the higher result counts, and two successes make a critical success. */
+export function combineDegrees(a, b) {
+  const ia = DEGREES.indexOf(a), ib = DEGREES.indexOf(b);
+  if (ia >= 2 && ib >= 2) return "criticalSuccess";
+  return DEGREES[Math.max(ia, ib)];
+}
+/** A Team on its own cannot critically succeed. */
+export const capUnled = d => (d === "criticalSuccess" ? "success" : d);
 
 /* ---------- weekly actions ---------- */
 export const actionBudget = team => BASE_TEAM_ACTIONS + (team.nearSecure ? 1 : 0);
@@ -183,7 +198,7 @@ export function applyRecovery(state, teamId, rolls) {
 /* ---------- stash and toolkits ---------- */
 export function stashAdd(state, teamId, item) {
   const team = need(state, teamId); const id = uid();
-  team.stash.push({ id, name: text(item?.name, 120) || "Item", qty: clampInt(item?.qty ?? 1, 0), toolkit: !!item?.toolkit, uses: clampInt(item?.uses, 0, 99), img: text(item?.img, 1000) });
+  team.stash.push({ id, name: text(item?.name, 120) || "Item", qty: clampInt(item?.qty ?? 1, 0), toolkit: !!item?.toolkit, uses: clampInt(item?.uses, 0, 99), inUse: false, img: text(item?.img, 1000) });
   return id;
 }
 export function stashUpdate(state, teamId, itemId, patch) {
@@ -192,6 +207,8 @@ export function stashUpdate(state, teamId, itemId, patch) {
   if ("qty" in patch) item.qty = clampInt(patch.qty, 0);
   if ("uses" in patch) item.uses = clampInt(patch.uses, 0, 99);
   if ("toolkit" in patch) item.toolkit = !!patch.toolkit;
+  if ("inUse" in patch) item.inUse = !!patch.inUse;
+  if (!item.toolkit || item.uses <= 0) item.inUse = false;
 }
 export function stashRemove(state, teamId, itemId) {
   const team = need(state, teamId); team.stash = team.stash.filter(i => i.id !== itemId);
@@ -201,10 +218,9 @@ export function stashMove(state, fromTeamId, itemId, toTeamId) {
   const item = from.stash.find(i => i.id === itemId); if (!item) throw Error("Unknown stash item");
   from.stash = from.stash.filter(i => i.id !== itemId); to.stash.push(item);
 }
-/** A toolkit's item bonus equals its current Uses; using it costs 1 Use. Returns the bonus granted. */
-export function useToolkit(state, teamId, itemId) {
-  const item = need(state, teamId).stash.find(i => i.id === itemId);
-  if (!item?.toolkit) throw Error("Not a toolkit");
-  if (item.uses <= 0) throw Error(`${item.name} has no Uses left`);
-  const bonus = item.uses; item.uses -= 1; return bonus;
+/** Spend 1 Use from the Team's toolkit in use, for one check. Returns { bonus, name, left } or null when none is in use. */
+export function spendToolkit(state, teamId) {
+  const kit = activeToolkit(need(state, teamId)); if (!kit) return null;
+  const bonus = kit.uses; kit.uses -= 1; if (kit.uses <= 0) kit.inUse = false;
+  return { bonus, name: kit.name, left: kit.uses };
 }

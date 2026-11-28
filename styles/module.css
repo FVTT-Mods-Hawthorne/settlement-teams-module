@@ -43,3 +43,8 @@
 .settlement-teams .st-stash input[type="number"] { width: 56px; }
 .settlement-teams textarea { width: 100%; resize: vertical; }
 .settlement-teams .st-roster input[type="text"] { width: 100%; }
+.settlement-teams .st-admin { display: flex; flex-direction: column; gap: 6px; }
+.settlement-teams .st-admin details { margin-top: 2px; }
+.settlement-teams .st-chip > a { flex: 0 0 auto; opacity: 0.7; }
+.settlement-teams .st-chip > a:hover { opacity: 1; }
+.settlement-teams .st-skills tfoot th { font-weight: bold; }
